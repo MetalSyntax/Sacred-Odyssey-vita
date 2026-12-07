@@ -27,6 +27,8 @@ void gl_preload();
 
 void gl_swap();
 
+void gl_loading_overlay_step(unsigned step);
+
 // Sin FBO propio de este port: los binds del engine pasan directo a vitaGL
 // (ver glutil.c). Esto solo observa/loguea los FBOs propios del engine
 // (shadow maps/render-to-texture, != 0), que siguen andando igual.
@@ -83,6 +85,13 @@ void glActiveTexture_soloader(GLenum texture);
 void glBindTexture_soloader(GLenum target, GLuint texture);
 void glDrawArrays_soloader(GLenum mode, GLint first, GLsizei count);
 void glDrawElements_soloader(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices);
+
+// Optional offscreen FBO (with depth24+stencil8) used when
+// Aspect Ratio = ORIGINAL 3:2 or Scaling Filter != SMOOTH.
+// filter_mode: 0 = NEAR (GL_NEAREST), 1 = SMOOTH (GL_LINEAR), 2 = SHARP (unsharp mask).
+int gl_game_fbo_set_active(int enable, int w, int h);
+int gl_game_fbo_is_active(void);
+void gl_game_present(int x, int y, int w, int h, int filter_mode);
 
 #ifdef __cplusplus
 };

@@ -4,6 +4,7 @@
 #include "utils/dialog.h"
 #include "controls.h"
 #include "audio.h"
+#include "port_menu.h"
 
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
@@ -133,7 +134,9 @@ int main(void) {
 
     resolve_entrypoints();
 
+    port_config_load();
     gl_init();
+    vglWaitVblankStart(GL_FALSE);
     l_info("vitaGL initialized successfully.");
 
     l_info("Initializing audio (sceAudioOut, AudioTrack shim)...");
@@ -191,11 +194,33 @@ int main(void) {
     while (1) {
         sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
 
+        if (menu_active()) {
+            if (menu_frame())
+                gl_swap();
+            else
+                sceKernelDelayThread(16000);
+            if (menu_quit_requested())
+                break;
+            continue;
+        }
+
         // Update physical controls, analog sticks, virtual buttons, and touch slots
         controls_update();
+        if (menu_active())
+            continue;
+
+        int need_fbo = (g_aspect_original || g_filter_mode != FILTER_SMOOTH);
+        int fbo_ok = gl_game_fbo_set_active(need_fbo, 960, 544);
 
         // Render frame, then swap.
         nativeGameRendererRender(&jni, NULL);
+        if (fbo_ok) {
+            gl_game_present(g_aspect_original ? ORIG_X : 0, 0,
+                            g_aspect_original ? ORIG_W : 960, 544,
+                            g_filter_mode);
+        }
+        port_menu_render();
+        port_menu_mark_stable();
         gl_swap();
 
         frame_count++;

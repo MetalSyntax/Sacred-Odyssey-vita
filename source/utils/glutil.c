@@ -8,6 +8,7 @@
  */
 
 #include "utils/glutil.h"
+#include "port_menu.h"
 
 #include "utils/utils.h"
 #include "utils/dialog.h"
@@ -217,13 +218,20 @@ void gl_init() {
     file_mkpath(DATA_PATH "cache/shaders/", 0777);
     vglSetShaderCachePath(DATA_PATH "cache/shaders");
 
-    vglInitExtended(0, 960, 544, 6 * 1024 * 1024, SCE_GXM_MULTISAMPLE_4X);
+    vglUseTripleBuffering(GL_FALSE);
+    vglInitExtended(0, 960, 544, 6 * 1024 * 1024, port_menu_msaa_mode());
 }
 
+static GLuint s_bound_fbo = 0;
+static GLuint s_game_fbo = 0, s_game_tex = 0, s_game_rb = 0;
+static GLuint s_blit_prog = 0, s_sharp_prog = 0;
+static int s_game_fbo_active = 0;
+static int s_game_fbo_w = 0, s_game_fbo_h = 0;
+
 void glBindFramebuffer_soloader(GLenum target, GLuint framebuffer) {
-    // Sin FBO propio de este port: todo bind pasa directo a vitaGL. Los FBOs
-    // del engine (shadow maps, render-to-texture, != 0) son enteramente suyos
-    // y siguen andando igual; esto solo observa para saber si existen.
+    if (target == GL_FRAMEBUFFER) {
+        s_bound_fbo = framebuffer;
+    }
     if (framebuffer != 0) {
         static unsigned own_logged;
         if (own_logged < 5) {
@@ -231,11 +239,252 @@ void glBindFramebuffer_soloader(GLenum target, GLuint framebuffer) {
             l_info("[gl_fbo] engine using own FBO %u (target=0x%x)", framebuffer, target);
         }
     }
-    glBindFramebuffer(target, framebuffer);
+    if (s_game_fbo_active && s_game_fbo && target == GL_FRAMEBUFFER) {
+        glBindFramebuffer(target, framebuffer ? framebuffer : s_game_fbo);
+    } else {
+        glBindFramebuffer(target, framebuffer);
+    }
+}
+
+static GLuint compile_blit_prog(const char *fs_src) {
+    static const char *vs_src =
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aUV;\n"
+        "varying vec2 vUV;\n"
+        "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vUV = aUV; }\n";
+    GLuint v = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(v, 1, &vs_src, NULL);
+    glCompileShader(v);
+    GLuint f = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(f, 1, &fs_src, NULL);
+    glCompileShader(f);
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "aPos");
+    glBindAttribLocation(p, 1, "aUV");
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    return p;
+}
+
+int gl_game_fbo_is_active(void) {
+    return s_game_fbo_active;
+}
+
+int gl_game_fbo_set_active(int enable, int w, int h) {
+    if (!enable) {
+        if (s_game_fbo_active) {
+            s_game_fbo_active = 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo);
+        }
+        return 0;
+    }
+    if (s_game_fbo && s_game_fbo_w == w && s_game_fbo_h == h) {
+        if (!s_game_fbo_active) {
+            s_game_fbo_active = 1;
+            if (s_bound_fbo == 0)
+                glBindFramebuffer(GL_FRAMEBUFFER, s_game_fbo);
+        }
+        return 1;
+    }
+
+    GLint tex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    if (!s_game_tex) glGenTextures(1, &s_game_tex);
+    glBindTexture(GL_TEXTURE_2D, s_game_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+
+#ifndef GL_DEPTH24_STENCIL8
+#define GL_DEPTH24_STENCIL8 0x88F0
+#endif
+#ifndef GL_DEPTH_STENCIL_ATTACHMENT
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
+#endif
+
+    if (!s_game_rb) glGenRenderbuffers(1, &s_game_rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, s_game_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+
+    if (!s_game_fbo) glGenFramebuffers(1, &s_game_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_game_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_game_tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_game_rb);
+
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        l_error("game FBO %dx%d incomplete (0x%x): back to direct rendering", w, h, st);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo);
+        s_game_fbo_active = 0;
+        return 0;
+    }
+
+    if (!s_blit_prog) {
+        static const char *fs_blit =
+            "precision mediump float;\n"
+            "varying vec2 vUV;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() { gl_FragColor = vec4(texture2D(uTex, vUV).rgb, 1.0); }\n";
+        s_blit_prog = compile_blit_prog(fs_blit);
+    }
+    if (!s_sharp_prog) {
+        static const char *fs_sharp =
+            "precision mediump float;\n"
+            "varying vec2 vUV;\n"
+            "uniform sampler2D uTex;\n"
+            "uniform vec2 uTexel;\n"
+            "void main() {\n"
+            "  vec3 c = texture2D(uTex, vUV).rgb;\n"
+            "  vec3 b = texture2D(uTex, vUV + vec2(uTexel.x, 0.0)).rgb\n"
+            "         + texture2D(uTex, vUV - vec2(uTexel.x, 0.0)).rgb\n"
+            "         + texture2D(uTex, vUV + vec2(0.0, uTexel.y)).rgb\n"
+            "         + texture2D(uTex, vUV - vec2(0.0, uTexel.y)).rgb;\n"
+            "  gl_FragColor = vec4(clamp(c + 0.7 * (c - b * 0.25), 0.0, 1.0), 1.0);\n"
+            "}\n";
+        s_sharp_prog = compile_blit_prog(fs_sharp);
+    }
+
+    s_game_fbo_w = w;
+    s_game_fbo_h = h;
+    s_game_fbo_active = 1;
+    if (s_bound_fbo)
+        glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo);
+    else
+        glBindFramebuffer(GL_FRAMEBUFFER, s_game_fbo);
+    l_info("[glutil] game FBO %dx%d ready (depth24+stencil8)", w, h);
+    return 1;
+}
+
+void gl_game_present(int x, int y, int w, int h, int filter_mode) {
+    if (!s_game_fbo_active || !s_game_fbo)
+        return;
+
+    GLint prog = 0, active = 0, tex = 0, abuf = 0, vp[4] = {0}, en[2] = {0};
+    GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
+              sc = glIsEnabled(GL_SCISSOR_TEST), cull = glIsEnabled(GL_CULL_FACE),
+              sten = glIsEnabled(GL_STENCIL_TEST);
+    GLfloat cc[4] = {0};
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+    for (int i = 0; i < 2; i++)
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en[i]);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+    glViewport(0, 0, REAL_SCREEN_W, REAL_SCREEN_H);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    float x0 = (float)x / ((float)REAL_SCREEN_W * 0.5f) - 1.0f;
+    float x1 = (float)(x + w) / ((float)REAL_SCREEN_W * 0.5f) - 1.0f;
+    float y0 = 1.0f - (float)y / ((float)REAL_SCREEN_H * 0.5f);
+    float y1 = 1.0f - (float)(y + h) / ((float)REAL_SCREEN_H * 0.5f);
+    const GLfloat pos[8] = { x0, y0, x1, y0, x0, y1, x1, y1 };
+    const GLfloat uv[8]  = { 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+
+    GLuint use_prog = (filter_mode == 2 && s_sharp_prog) ? s_sharp_prog : s_blit_prog;
+    glUseProgram(use_prog);
+    glBindTexture(GL_TEXTURE_2D, s_game_tex);
+    GLint filt = (filter_mode == 0) ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+    glUniform1i(glGetUniformLocation(use_prog, "uTex"), 0);
+    if (use_prog == s_sharp_prog && s_game_fbo_w > 0 && s_game_fbo_h > 0) {
+        glUniform2f(glGetUniformLocation(use_prog, "uTexel"),
+                    1.0f / (float)s_game_fbo_w, 1.0f / (float)s_game_fbo_h);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uv);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    for (int i = 0; i < 2; i++)
+        if (!en[i]) glDisableVertexAttribArray(i);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+    glActiveTexture((GLenum)active);
+    glUseProgram((GLuint)prog);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    glClearColor(cc[0], cc[1], cc[2], cc[3]);
+    if (blend) glEnable(GL_BLEND);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (sc) glEnable(GL_SCISSOR_TEST);
+    if (cull) glEnable(GL_CULL_FACE);
+    if (sten) glEnable(GL_STENCIL_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo ? s_bound_fbo : s_game_fbo);
 }
 
 void gl_swap() {
     vglSwapBuffers(GL_FALSE);
+}
+
+void gl_loading_overlay_step(unsigned step) {
+    GLint vp[4] = {0}, scbox[4] = {0};
+    GLfloat cc[4] = {0};
+    GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean depth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean sten = glIsEnabled(GL_STENCIL_TEST);
+
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetIntegerv(GL_SCISSOR_BOX, scbox);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, REAL_SCREEN_W, REAL_SCREEN_H);
+
+    glClearColor(0.03f, 0.04f, 0.06f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Draw a centered-bottom progress track + animated slider via glScissor+glClear
+    // so shader/VBO/attrib state is untouched while World::LoadMap is mid-load.
+    glEnable(GL_SCISSOR_TEST);
+    const int bar_x = 280;
+    const int bar_y = 64;
+    const int bar_w = 400;
+    const int bar_h = 12;
+
+    glScissor(bar_x, bar_y, bar_w, bar_h);
+    glClearColor(0.14f, 0.16f, 0.22f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    const int seg_w = 110;
+    const int travel = bar_w - 4 - seg_w;
+    unsigned phase = step % 24u;
+    int pos = (phase <= 12u) ? (int)((phase * (unsigned)travel) / 12u)
+                             : (int)(((24u - phase) * (unsigned)travel) / 12u);
+    glScissor(bar_x + 2 + pos, bar_y + 2, seg_w, bar_h - 4);
+    glClearColor(0.88f, 0.70f, 0.24f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glDisable(GL_SCISSOR_TEST);
+    vglSwapBuffers(GL_FALSE);
+
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    glScissor(scbox[0], scbox[1], scbox[2], scbox[3]);
+    glClearColor(cc[0], cc[1], cc[2], cc[3]);
+    if (sc) glEnable(GL_SCISSOR_TEST);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (sten) glEnable(GL_STENCIL_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      s_bound_fbo ? s_bound_fbo : (s_game_fbo_active ? s_game_fbo : 0));
 }
 
 void glShaderSource_soloader(GLuint shader, GLsizei count,

@@ -346,6 +346,7 @@ typedef struct {
     // otro archivo (swap-with-last) -- corrupcion de datos en el parse del
     // engine justo en autoguardado/transicion de stage.
     int stale;
+    uint32_t path_hash;
 } FCacheEntry;
 
 typedef struct {
@@ -362,7 +363,17 @@ static int s_fcache_handles_init = 0;
 static pthread_mutex_t s_fcache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static char s_neg_cache[NEG_CACHE_SIZE][256];
+static uint32_t s_neg_cache_hash[NEG_CACHE_SIZE];
 static int s_neg_cache_count = 0;
+
+static inline uint32_t fnv1a_path(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
 
 static inline int fcache_is_handle(void *f) {
     uintptr_t p = (uintptr_t) f;
@@ -378,8 +389,10 @@ static void fcache_init_handles_locked(void) {
 }
 
 static int fcache_find_entry_locked(const char *path) {
+    uint32_t h = fnv1a_path(path);
     for (int i = 0; i < s_fcache_entry_count; i++) {
-        if (strcmp(s_fcache_entries[i].path, path) == 0) return i;
+        if (s_fcache_entries[i].path_hash == h &&
+            strcmp(s_fcache_entries[i].path, path) == 0) return i;
     }
     return -1;
 }
@@ -389,8 +402,10 @@ static int fcache_find_entry_locked(const char *path) {
 // chequeo de duplicados de populate, para que una apertura nueva nunca vea
 // bytes viejos.
 static int fcache_find_valid_entry_locked(const char *path) {
+    uint32_t h = fnv1a_path(path);
     for (int i = 0; i < s_fcache_entry_count; i++) {
         if (!s_fcache_entries[i].stale &&
+            s_fcache_entries[i].path_hash == h &&
             strcmp(s_fcache_entries[i].path, path) == 0) return i;
     }
     return -1;
@@ -505,11 +520,14 @@ void fcache_invalidate(const char *path) {
             l_debug("[fcache] invalidated %s", path);
         }
     }
+    uint32_t nh = fnv1a_path(path);
     for (int i = 0; i < s_neg_cache_count; ) {
-        if (strcmp(s_neg_cache[i], path) == 0) {
+        if (s_neg_cache_hash[i] == nh && strcmp(s_neg_cache[i], path) == 0) {
             if (i + 1 < s_neg_cache_count) {
                 memmove(&s_neg_cache[i], &s_neg_cache[i + 1],
                         (size_t) (s_neg_cache_count - i - 1) * sizeof(s_neg_cache[0]));
+                memmove(&s_neg_cache_hash[i], &s_neg_cache_hash[i + 1],
+                        (size_t) (s_neg_cache_count - i - 1) * sizeof(s_neg_cache_hash[0]));
             }
             s_neg_cache_count--;
         } else {
@@ -600,6 +618,7 @@ static void fcache_populate(const char *path, FILE *real_file) {
     e->size = size;
     e->last_used = ++s_fcache_clock;
     e->stale = 0;
+    e->path_hash = fnv1a_path(path);
     s_fcache_total_bytes += size;
     pthread_mutex_unlock(&s_fcache_lock);
 
@@ -691,24 +710,22 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
     normalize_path(filename, norm_buf, sizeof(norm_buf));
     const char *path = norm_buf;
 
-    // Fast return if file is known not to exist (avoid repeating failed disk seeks)
+    // Fast return if file is known not to exist or is already cached in RAM
     if (mode && strchr(mode, 'r') && !strpbrk(mode, "wa+")) {
+        uint32_t nh = fnv1a_path(path);
         pthread_mutex_lock(&s_fcache_lock);
         for (int i = 0; i < s_neg_cache_count; i++) {
-            if (strcmp(s_neg_cache[i], path) == 0) {
+            if (s_neg_cache_hash[i] == nh && strcmp(s_neg_cache[i], path) == 0) {
                 pthread_mutex_unlock(&s_fcache_lock);
                 return NULL;
             }
         }
-        pthread_mutex_unlock(&s_fcache_lock);
-    }
-
-    // Fast return if already cached in RAM (0ms file load). Stale entries
-    // (invalidadas por escritura posterior) no cuentan como hit: van a disco.
-    if (fcache_is_cacheable_mode(mode)) {
-        pthread_mutex_lock(&s_fcache_lock);
-        int entry_idx = fcache_find_valid_entry_locked(path);
-        FILE *cached = (entry_idx >= 0) ? fcache_open_handle_locked(entry_idx) : NULL;
+        FILE *cached = NULL;
+        if (fcache_is_cacheable_mode(mode)) {
+            int entry_idx = fcache_find_valid_entry_locked(path);
+            if (entry_idx >= 0)
+                cached = fcache_open_handle_locked(entry_idx);
+        }
         pthread_mutex_unlock(&s_fcache_lock);
         if (cached) {
             // 2026-09-19 (usuario): bajon de FPS al pelear con el jefe cuando
@@ -944,6 +961,7 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
             if (s_neg_cache_count < NEG_CACHE_SIZE) {
                 strncpy(s_neg_cache[s_neg_cache_count], path, 255);
                 s_neg_cache[s_neg_cache_count][255] = '\0';
+                s_neg_cache_hash[s_neg_cache_count] = fnv1a_path(path);
                 s_neg_cache_count++;
             }
             pthread_mutex_unlock(&s_fcache_lock);

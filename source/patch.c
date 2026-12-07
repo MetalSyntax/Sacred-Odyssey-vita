@@ -133,11 +133,13 @@ static void world_load_yield(void) {
     // corrida nueva: >5s sin llamadas = otro LoadMap (el contador se resetea).
     // ~4 lineas por transicion; despreciable frente al I/O de la carga.
     static unsigned loadmap_done = 0;
+    static unsigned loadmap_step = 0;
     static uint64_t loadmap_start_ms = 0;
     static uint64_t loadmap_last_ms = 0;
     uint64_t now_ms = current_timestamp_ms();
-    if (loadmap_start_ms == 0 || now_ms - loadmap_last_ms > 5000) {
+    if (loadmap_start_ms == 0 || now_ms - loadmap_last_ms > 2000) {
         loadmap_done = 0;
+        loadmap_step = 0;
         loadmap_start_ms = now_ms;
         l_debug("[loadmap] object loop start");
     }
@@ -148,11 +150,14 @@ static void world_load_yield(void) {
                 loadmap_done, (unsigned long long)(now_ms - loadmap_start_ms));
     }
 
+    // Only present a temporary loading bar if World::LoadMap takes >= 350ms,
+    // and never call bare vglSwapBuffers mid-frame without clearing/drawing on FBO 0.
+    if (now_ms - loadmap_start_ms < 350) return;
+
     static uint64_t last_swap_ms = 0;
-    uint64_t now = now_ms;
-    if (now - last_swap_ms < 150) return;
-    last_swap_ms = now;
-    gl_swap();
+    if (now_ms - last_swap_ms < 150) return;
+    last_swap_ms = now_ms;
+    gl_loading_overlay_step(loadmap_step++);
 }
 
 // Raw-offset patches for libsacredodyssey.so v1.0.6 (Thumb-2). Same discipline
@@ -556,16 +561,16 @@ static void so_patch_v106(void) {
     // fija conocida en tiempo de ensamblado del trampolin.
     //     3463d4: ldr r3, [r4, #72]   (replay)
     //     3463d6: ldr r2, [r3, #80]   (replay)
-    //     3463d8: push {r0-r5, lr}
+    //     3463d8: push {r0-r6, lr}    (8 regs = 32 bytes, keeps SP 8-byte aligned for AAPCS/NEON)
     //     3463da: ldr r3, [pc, #12]   ; -> 3463e8 (placeholder, parcheado en runtime)
     //     3463dc: blx r3
-    //     3463de: pop {r0-r5, lr}
+    //     3463de: pop {r0-r6, lr}
     //     3463e2: b.w 0x2171ae        ; resume
     //     3463e8: .word <direccion de world_load_yield, parcheada en runtime>
     {
         static const uint16_t tramp[] = {
-            0x6ca3, 0x6d1a, 0xb53f, 0x4b03, 0x4798, 0xe8bd,
-            0x403f, 0xf6d0, 0xbee4, 0x46c0, 0x0000, 0x0000
+            0x6ca3, 0x6d1a, 0xb57f, 0x4b03, 0x4798, 0xe8bd,
+            0x407f, 0xf6d0, 0xbee4, 0x46c0, 0x0000, 0x0000
         };
         static const uint32_t br = 0xb913f12f; // b.w 0x3463d4 desde 0x2171aa
         volatile uint32_t *site =
@@ -634,16 +639,16 @@ static void so_patch_v106(void) {
     // trampolin de arriba).
     //     3463ec: ldr r3, [r4, #72]   (replay)
     //     3463ee: mov r0, r4         (replay)
-    //     3463f0: push {r0-r5, lr}
+    //     3463f0: push {r0-r6, lr}    (8 regs = 32 bytes, keeps SP 8-byte aligned for AAPCS/NEON)
     //     3463f2: ldr r3, [pc, #12]   ; -> 346400 (placeholder, parcheado en runtime)
     //     3463f4: blx r3
-    //     3463f6: pop {r0-r5, lr}
+    //     3463f6: pop {r0-r6, lr}
     //     3463fa: b.w 0x2170b4        ; resume
     //     346400: .word <direccion de world_load_yield, parcheada en runtime>
     {
         static const uint16_t tramp2[] = {
-            0x6ca3, 0x4620, 0xb53f, 0x4b03, 0x4798, 0xe8bd,
-            0x403f, 0xf6d0, 0xbe5b, 0x46c0, 0x0000, 0x0000
+            0x6ca3, 0x4620, 0xb57f, 0x4b03, 0x4798, 0xe8bd,
+            0x407f, 0xf6d0, 0xbe5b, 0x46c0, 0x0000, 0x0000
         };
         static const uint32_t br2 = 0xb99cf12f; // b.w 0x3463ec desde 0x2170b0
         volatile uint32_t *site2 =

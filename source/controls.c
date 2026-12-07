@@ -1,4 +1,5 @@
 #include "controls.h"
+#include "port_menu.h"
 #include "utils/logger.h"
 
 #include <so_util/so_util.h>
@@ -613,7 +614,40 @@ void controls_init(so_touch_fn touch_fn, so_key_fn key_down_fn, so_key_fn key_up
 }
 
 void controls_update(void) {
+    static int s_wait_menu_release = 0;
     if (sceCtrlPeekBufferPositive(0, &g_pad, 1) <= 0) {
+        return;
+    }
+
+    if (s_wait_menu_release) {
+        if (g_pad.buttons) {
+            s_old_buttons = g_pad.buttons;
+            s_current_buttons = g_pad.buttons;
+            return;
+        }
+        s_wait_menu_release = 0;
+    }
+
+    // SELECT + START abre el menu de extras (como en Dungeon Hunter 2 / N.O.V.A. 2).
+    if ((g_pad.buttons & SCE_CTRL_START) && (g_pad.buttons & SCE_CTRL_SELECT) &&
+        !((s_current_buttons & SCE_CTRL_START) && (s_current_buttons & SCE_CTRL_SELECT))) {
+        for (int s = 0; s < MAX_TOUCH_SLOTS; s++) {
+            if (s_slotHwId[s] != -1) {
+                if (s_nativeTouch) {
+                    s_nativeTouch(s_jniEnv, NULL, 0, s_lastX[s], s_lastY[s], s);
+                }
+                s_slotHwId[s] = -1;
+                s_lastX[s] = -1;
+                s_lastY[s] = -1;
+            }
+        }
+        s_cam_stick_deflected = false;
+        s_vcam_cur_x = 0.0f;
+        s_vcam_cur_y = 0.0f;
+        s_old_buttons = g_pad.buttons;
+        s_current_buttons = g_pad.buttons;
+        s_wait_menu_release = 1;
+        menu_open();
         return;
     }
 
@@ -634,17 +668,24 @@ void controls_update(void) {
         float vy = cam_look_curve(ry) * CAM_SPEED_Y * k;
 
         if (vx != 0.0f || vy != 0.0f) {
-            s_cam_stick_deflected = true;
-            s_vcam_cur_x += vx;
-            s_vcam_cur_y += vy;
+            if (!s_cam_stick_deflected) {
+                // First frame of stick deflection: report (0,0) like initial touch-down
+                // so CameraManager latches lastCamDir before applying rotation delta.
+                s_cam_stick_deflected = true;
+                s_vcam_cur_x = 0.0f;
+                s_vcam_cur_y = 0.0f;
+            } else {
+                s_vcam_cur_x += vx;
+                s_vcam_cur_y += vy;
 
-            // Continuous horizontal wrap at 4*PI (1080.0f units in Sacred Odyssey engine space)
-            while (s_vcam_cur_x > 1080.0f)  s_vcam_cur_x -= 1080.0f;
-            while (s_vcam_cur_x < -1080.0f) s_vcam_cur_x += 1080.0f;
+                // Continuous horizontal wrap at 4*PI (1080.0f units in Sacred Odyssey engine space)
+                while (s_vcam_cur_x > 1080.0f)  s_vcam_cur_x -= 1080.0f;
+                while (s_vcam_cur_x < -1080.0f) s_vcam_cur_x += 1080.0f;
 
-            // Vertical pitch/height clamp
-            if (s_vcam_cur_y > 150.0f)  s_vcam_cur_y = 150.0f;
-            if (s_vcam_cur_y < -150.0f) s_vcam_cur_y = -150.0f;
+                // Vertical pitch/height clamp
+                if (s_vcam_cur_y > 150.0f)  s_vcam_cur_y = 150.0f;
+                if (s_vcam_cur_y < -150.0f) s_vcam_cur_y = -150.0f;
+            }
         } else {
             s_cam_stick_deflected = false;
             s_vcam_cur_x = 0.0f;
@@ -674,10 +715,12 @@ void controls_update(void) {
         bool lr_now = (g_pad.buttons & SCE_CTRL_LTRIGGER) && (g_pad.buttons & SCE_CTRL_RTRIGGER);
         bool lr_before = (s_old_buttons & SCE_CTRL_LTRIGGER) && (s_old_buttons & SCE_CTRL_RTRIGGER);
         if (lr_now && !lr_before) {
-            s_hud_full_opacity = !s_hud_full_opacity;
-            l_info("[controls] L+R combo -> virtual HUD %s", s_hud_full_opacity ? "revealed (full opacity)" : "dimmed again");
+            g_touch_hidden = !g_touch_hidden;
+            port_config_save();
+            l_info("[controls] L+R combo -> virtual HUD %s", !g_touch_hidden ? "revealed (full opacity)" : "dimmed again");
         }
     }
+    s_hud_full_opacity = !g_touch_hidden;
     int hud_alpha = s_hud_full_opacity ? 255 : DIM_ALPHA;
 
     // Physical controls now duplicate every on-screen virtual button
@@ -771,11 +814,11 @@ void controls_update(void) {
     dim_widget(HUD_OFFSET_SWITCH_WEAPON, 255);
 
     // Menu Key Events:
-    // START -> KEYCODE_BACK (4) / Menu
-    if (pressed & SCE_CTRL_START) {
+    // PAUSE -> KEYCODE_BACK (4) / Menu (skip if SELECT held so SELECT+START opens extras menu)
+    if ((pressed & g_bind[A_PAUSE]) && !(g_pad.buttons & SCE_CTRL_SELECT)) {
         if (s_nativeKeyDown) s_nativeKeyDown(s_jniEnv, NULL, 4);
     }
-    if (released & SCE_CTRL_START) {
+    if (released & g_bind[A_PAUSE]) {
         if (s_nativeKeyUp) s_nativeKeyUp(s_jniEnv, NULL, 4);
     }
 
@@ -787,7 +830,14 @@ void controls_update(void) {
     SceTouchData touch;
     if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) > 0) {
         for (int i = 0; i < touch.reportNum && num_reports < MAX_REPORTS; i++) {
-            int x = (int)(touch.report[i].x * SCREEN_W / 1920.0f);
+            int x;
+            if (g_aspect_original) {
+                int px = (int)(touch.report[i].x * 960.0f / 1920.0f);
+                if (px < ORIG_X || px >= ORIG_X + ORIG_W) continue;
+                x = (int)((px - ORIG_X) * SCREEN_W / (float)ORIG_W);
+            } else {
+                x = (int)(touch.report[i].x * SCREEN_W / 1920.0f);
+            }
             int y = (int)(touch.report[i].y * SCREEN_H / 1088.0f);
             if (x < 0) x = 0; if (x >= SCREEN_W) x = SCREEN_W - 1;
             if (y < 0) y = 0; if (y >= SCREEN_H) y = SCREEN_H - 1;
@@ -798,39 +848,6 @@ void controls_update(void) {
         }
     }
 
-    // 2. Physical Button to Virtual Widget mappings (using stable negative IDs):
-    // Scheme:
-    // CROSS (X)    = Sword Attack (fixed coordinate, no dynamic override)
-    // CIRCLE       = Shield / Defense (fixed coordinate, no dynamic override)
-    // SQUARE       = Minimap (lower down on right side, never top-right sword)
-    // TRIANGLE     = Horse (fixed coordinate, no dynamic override)
-    // L-TRIGGER    = Shield / Defense or Target Lock
-    // R-TRIGGER    = Horse
-    // SELECT       = Weapon Switch / In-Game Menu (top-right corner)
-
-    // CROSS/CIRCLE/TRIANGLE fixed engine-space (800x480) coordinates,
-    // remeasured directly off screenshots/hj/2026-09-16/2026-09-16-204503.jpg
-    // (960x544 real framebuffer) with a 40px reference grid overlay + a
-    // gold-ring color-mask centroid pass, then converted with the SAME
-    // linear 800/960, 480/544 stretch glViewport_soloader/glScissor_soloader
-    // already apply engine-side (see source/utils/glutil.c) -- not a guess:
-    //   Attack (flame sword, bottom-right): screenshot (890,400) -> (742,353)
-    //   Shield (wave shield, bottom-center-right): screenshot (760,480) -> (633,424)
-    //   Horse (bottom-right corner): screenshot (925,505) -> (771,446)
-    // These match (within a few px) the previous session's fallback values,
-    // confirming the COORDINATES were never the bug. The actual, previously
-    // untested bug: get_widget_pos()'s dynamic override could silently steal
-    // the tap away from these confirmed-correct spots whenever some OTHER
-    // HudWidget slot in the same Hud table (button_action/button_attack/
-    // button_defense/button_ChangeToHorse/...) reads back "visible"/"active"
-    // stale-true from a leftover HUD-transition write -- the exact same class
-    // of dangling-widget-table bug already confirmed THREE times over in this
-    // file's own history (is_plausible_ptr's own comment trail). Since these
-    // three icons are static HUD chrome (they never move or disappear during
-    // normal gameplay, confirmed by this same screenshot), the dynamic lookup
-    // buys nothing here but inherits all of that fragility -- removed
-    // entirely for these three; SQUARE/L-TRIGGER/R-TRIGGER/SELECT keep it
-    // (not reported broken, out of scope for this pass).
     #define BTN_ATTACK_X 742.0f
     #define BTN_ATTACK_Y 353.0f
     #define BTN_SHIELD_X 633.0f
@@ -838,61 +855,61 @@ void controls_update(void) {
     #define BTN_HORSE_X  771.0f
     #define BTN_HORSE_Y  446.0f
 
-    // CROSS (X): Sword Attack.
-    if (g_pad.buttons & SCE_CTRL_CROSS) {
-        if (pressed & SCE_CTRL_CROSS) {
-            l_info("[controls] Cross -> Attack tap (%.0f, %.0f)", BTN_ATTACK_X, BTN_ATTACK_Y);
+    // Sword Attack (remappable, default CROSS)
+    if (g_pad.buttons & g_bind[A_ATTACK]) {
+        if (pressed & g_bind[A_ATTACK]) {
+            l_info("[controls] Attack tap (%.0f, %.0f)", BTN_ATTACK_X, BTN_ATTACK_Y);
         }
         if (num_reports < MAX_REPORTS) {
-            reports[num_reports].id = -2; // Virtual ID for Cross
+            reports[num_reports].id = -2;
             reports[num_reports].x = (int)BTN_ATTACK_X;
             reports[num_reports].y = (int)BTN_ATTACK_Y;
             num_reports++;
         }
     }
 
-    // CIRCLE: Defense / Shield (never opens menu).
-    if (g_pad.buttons & SCE_CTRL_CIRCLE) {
-        if (pressed & SCE_CTRL_CIRCLE) {
-            l_info("[controls] Circle -> Shield tap (%.0f, %.0f)", BTN_SHIELD_X, BTN_SHIELD_Y);
+    // Defense / Shield (remappable, default CIRCLE)
+    if (g_pad.buttons & g_bind[A_SHIELD]) {
+        if (pressed & g_bind[A_SHIELD]) {
+            l_info("[controls] Shield tap (%.0f, %.0f)", BTN_SHIELD_X, BTN_SHIELD_Y);
         }
         if (num_reports < MAX_REPORTS) {
-            reports[num_reports].id = -5; // Virtual ID for Circle Shield
+            reports[num_reports].id = -5;
             reports[num_reports].x = (int)BTN_SHIELD_X;
             reports[num_reports].y = (int)BTN_SHIELD_Y;
             num_reports++;
         }
     }
 
-    // SQUARE: Map / Minimap (lower down on right side, never top-right sword)
-    if (g_pad.buttons & SCE_CTRL_SQUARE) {
+    // Map / Minimap (remappable, default SQUARE)
+    if (g_pad.buttons & g_bind[A_MINIMAP]) {
         float x = 725.0f, y = 120.0f;
         if (!get_widget_pos(HUD_OFFSET_MINI_MAP, &x, &y) || y < 60.0f) {
             x = 725.0f; y = 120.0f;
         }
         if (num_reports < MAX_REPORTS) {
-            reports[num_reports].id = -3; // Virtual ID for Square
+            reports[num_reports].id = -3;
             reports[num_reports].x = (int)x;
             reports[num_reports].y = (int)y;
             num_reports++;
         }
     }
 
-    // TRIANGLE: Mount / Dismount Horse.
-    if (g_pad.buttons & SCE_CTRL_TRIANGLE) {
-        if (pressed & SCE_CTRL_TRIANGLE) {
-            l_info("[controls] Triangle -> Horse tap (%.0f, %.0f)", BTN_HORSE_X, BTN_HORSE_Y);
+    // Mount / Dismount Horse (remappable, default TRIANGLE)
+    if (g_pad.buttons & g_bind[A_HORSE]) {
+        if (pressed & g_bind[A_HORSE]) {
+            l_info("[controls] Horse tap (%.0f, %.0f)", BTN_HORSE_X, BTN_HORSE_Y);
         }
         if (num_reports < MAX_REPORTS) {
-            reports[num_reports].id = -4; // Virtual ID for Triangle
+            reports[num_reports].id = -4;
             reports[num_reports].x = (int)BTN_HORSE_X;
             reports[num_reports].y = (int)BTN_HORSE_Y;
             num_reports++;
         }
     }
 
-    // L TRIGGER: Defense / Shield or Target Lock
-    if (g_pad.buttons & SCE_CTRL_LTRIGGER) {
+    // Defense / Target Lock (remappable, default L)
+    if (g_pad.buttons & g_bind[A_LOCK_DEF]) {
         float x = 630.0f, y = 425.0f;
         if (!get_widget_pos(HUD_OFFSET_DEFENSE, &x, &y) &&
             !get_widget_pos(HUD_OFFSET_BLOCK, &x, &y) &&
@@ -900,30 +917,30 @@ void controls_update(void) {
             x = 630.0f; y = 425.0f;
         }
         if (num_reports < MAX_REPORTS) {
-            reports[num_reports].id = -6; // Virtual ID for L Trigger
+            reports[num_reports].id = -6;
             reports[num_reports].x = (int)x;
             reports[num_reports].y = (int)y;
             num_reports++;
         }
     }
 
-    // R TRIGGER: Mount / Dismount Horse
-    if (g_pad.buttons & SCE_CTRL_RTRIGGER) {
+    // Mount / Sprint (remappable, default R)
+    if (g_pad.buttons & g_bind[A_MOUNT]) {
         float x = 775.0f, y = 452.0f;
         if (!get_widget_pos(HUD_OFFSET_CHANGE_HORSE, &x, &y) &&
             !get_widget_pos(HUD_OFFSET_CHANGE_RUN, &x, &y)) {
             x = 775.0f; y = 452.0f;
         }
         if (num_reports < MAX_REPORTS) {
-            reports[num_reports].id = -7; // Virtual ID for R Trigger
+            reports[num_reports].id = -7;
             reports[num_reports].x = (int)x;
             reports[num_reports].y = (int)y;
             num_reports++;
         }
     }
 
-    // SELECT: In-Game Menu / Bag / Weapon Switch (top-right corner)
-    if (g_pad.buttons & SCE_CTRL_SELECT) {
+    // In-Game Menu / Bag / Weapon Switch (remappable, default SELECT)
+    if ((g_pad.buttons & g_bind[A_MENU]) && !(g_pad.buttons & SCE_CTRL_START)) {
         float x = 765.0f, y = 35.0f;
         if (!get_widget_pos(HUD_OFFSET_IGM, &x, &y) &&
             !get_widget_pos(HUD_OFFSET_SYS_IGM, &x, &y) &&
@@ -932,7 +949,7 @@ void controls_update(void) {
             x = 765.0f; y = 35.0f;
         }
         if (num_reports < MAX_REPORTS) {
-            reports[num_reports].id = -8; // Virtual ID for Select
+            reports[num_reports].id = -8;
             reports[num_reports].x = (int)x;
             reports[num_reports].y = (int)y;
             num_reports++;
